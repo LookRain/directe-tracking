@@ -21,6 +21,12 @@ public final class MotionFollow {
     /// left (an exit, behind someone), and following there added wrong-person and false-lock checks on the synthetic
     /// bench's exits and run-outs (far-climbers.md).
     public var maxHeight = Double.infinity
+    /// Take the patch again from each accepted proposal (keeping the coast clock): for a climber the detectors never
+    /// confirm (tagged on the person's own box), whose pose drifts away from the tap's patch.
+    public var refresh = false
+    /// A match that only looks alike (>= `nccStill`, nothing moved) is taken at most this long (s) after something last
+    /// moved there: with `refresh` a patch of empty wall matches itself.
+    public var stillMax = Double.infinity
     public private(set) var proposed = 0, accepted = 0
 
     /// A grey region of the frame (origin ox, oy); `at` takes frame coordinates, clamped into the region.
@@ -92,7 +98,7 @@ public final class MotionFollow {
             }
         }
         if n > 0, Double(moving) / Double(n) > 0.03 { tMoved = t }
-        guard v >= nccStill || t - tMoved <= aliveS else { return nil }
+        guard v >= nccStill && t - tMoved <= stillMax || t - tMoved <= aliveS else { return nil }
         if (nb.center - b.center).norm > maxStep * h { return nil }
         if boxes.contains(where: { nb.iou($0) >= 0.3 }) { return nil }
         box = nb
@@ -107,16 +113,21 @@ public final class MotionFollow {
             if state == .lost { box = nil }
             return
         }
-        if let p = proposal, c.iou(p) > 0.9 { accepted += 1; return }  // coasting on our box: the anchor stays
+        var since = t
+        if let p = proposal, c.iou(p) > 0.9 {  // coasting on our box: the anchor stays
+            accepted += 1
+            guard refresh, let a = anchor else { return }
+            since = a.t
+        }
         guard c.height >= 6 else { return }
         let g = try withPixels(frame) { v in Self.grey(v, Int(c.x0) - 1, Int(c.y0) - 1, Int(c.x1) + 2, Int(c.y1) + 2) }
         let s = min(max(bodyPx / c.height, 0.35), 3.0)
         let x0 = max(Int(c.x0.rounded()), g.ox), y0 = max(Int(c.y0.rounded()), g.oy)
         let x1 = min(Int(c.x1.rounded()), g.ox + g.w), y1 = min(Int(c.y1.rounded()), g.oy + g.h)
         guard x1 - x0 >= 3, y1 - y0 >= 3 else { return }
-        anchor = (t, c, Self.resize(g, x0, y0, x1 - x0, y1 - y0, s), s)
+        anchor = (since, c, Self.resize(g, x0, y0, x1 - x0, y1 - y0, s), s)
         box = c
-        tMoved = t
+        if since == t { tMoved = t }
     }
 
     // MARK: pixels
