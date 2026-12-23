@@ -27,6 +27,10 @@ public final class MotionFollow {
     /// A match that only looks alike (>= `nccStill`, nothing moved) is taken at most this long (s) after something last
     /// moved there: with `refresh` a patch of empty wall matches itself.
     public var stillMax = Double.infinity
+    /// Someone detected within this many body heights who wasn't there when the patch was taken, and about the
+    /// climber's size, ends it: a climber who falls is seen again just below, while the patch still matches the wall
+    /// they left. Not over a match this good (`nccSure`): then they're still there, and it's someone passing. 0: off.
+    public var yieldNear = 2.0, nccSure: Float = 0.85
     public private(set) var proposed = 0, accepted = 0
 
     /// A grey region of the frame (origin ox, oy); `at` takes frame coordinates, clamped into the region.
@@ -39,6 +43,8 @@ public final class MotionFollow {
     private var anchor: (t: Double, box: Box, tpl: Grey, s: Double)?
     private var box: Box?
     private var tMoved = -1e9
+    private var beside: [Box] = []  // everyone else detected at the last look with the climber confirmed
+    private var seen: [Box] = []  // ...and at this look
     private var prev: (grey: Grey, offset: SIMD2<Double>)?
     private var proposal: Box?
 
@@ -57,6 +63,8 @@ public final class MotionFollow {
         let last = prev
         prev = (g, offset)
         proposal = nil
+        seen = boxes
+        if let last { beside = beside.map { $0.offset(offset - last.offset) } }
         guard shiftKnown else { anchor = nil; return nil }  // bumped: the climber may be anywhere
         if let b = box, let last { box = b.offset(offset - last.offset) }
         guard let a = anchor, let b = box, let last, t - a.t <= maxCoastS, a.box.height < maxHeight else { return nil }
@@ -98,6 +106,7 @@ public final class MotionFollow {
             }
         }
         if n > 0, Double(moving) / Double(n) > 0.03 { tMoved = t }
+        if v < nccSure, yieldNear > 0, boxes.contains(where: { isNew($0, by: b) }) { return nil }
         guard v >= nccStill && t - tMoved <= stillMax || t - tMoved <= aliveS else { return nil }
         if (nb.center - b.center).norm > maxStep * h { return nil }
         if boxes.contains(where: { nb.iou($0) >= 0.3 }) { return nil }
@@ -105,6 +114,13 @@ public final class MotionFollow {
         proposal = nb
         proposed += 1
         return nb
+    }
+
+    /// Someone about the climber's size near `b`, whom nobody seen beside the climber can be.
+    private func isNew(_ p: Box, by b: Box) -> Bool {
+        let h = max(b.height, 1)
+        guard (p.center - b.center).norm <= yieldNear * h, p.height > 0.5 * h, p.height < 2 * h else { return false }
+        return !beside.contains { ($0.center - p.center).norm <= 0.5 * max($0.height, h) }
     }
 
     /// After the tracker's step: a lock on a detector box re-anchors; a lock on our proposal moves the follow.
@@ -127,7 +143,10 @@ public final class MotionFollow {
         guard x1 - x0 >= 3, y1 - y0 >= 3 else { return }
         anchor = (since, c, Self.resize(g, x0, y0, x1 - x0, y1 - y0, s), s)
         box = c
-        if since == t { tMoved = t }
+        if since == t {
+            tMoved = t
+            beside = seen.filter { $0.iou(c) < 0.5 }
+        }
     }
 
     // MARK: pixels

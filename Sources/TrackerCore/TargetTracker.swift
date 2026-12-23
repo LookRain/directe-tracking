@@ -54,6 +54,10 @@ public final class TargetTracker {
     public private(set) var jumpT = -1e9
     /// Per-candidate veto for the next step (referee); applies to the first `exclude.count` view candidates.
     public var exclude: [Bool]?
+    /// The next step's candidate that nobody detected: where the climber should be by continuity (Perception
+    /// `MotionFollow`). A lock on it says nothing about who else is in view, since it may be the wall they just left:
+    /// nobody is learnt as someone else from it.
+    public var guess: Int?
     /// The referee turns this off: it decides re-locks.
     public var allowReacquire = true
     /// Camera being bumped/handled (last `camera` call): no identity changes.
@@ -239,6 +243,7 @@ public final class TargetTracker {
             bystanderRuled = bystanders.ruled(config)
         }
         let s = innerStep(t, view, spotter)
+        defer { guess = nil }
         if config.bystanders { learnBystanders(t, t - prevT, s, prevState, view) }
         if config.negatives || config.transact { learnPeople(t, s, prevState, view) }
         latch(s.state)
@@ -264,7 +269,7 @@ public final class TargetTracker {
         } else {
             profile.commitDue(t, cfg)
         }
-        guard cfg.negatives, k >= 0, !doubt, !(s.app < cfg.adaptApp), steady(),
+        guard cfg.negatives, k >= 0, k != guess, !doubt, !(s.app < cfg.adaptApp), steady(),
               !(t - profile.lastNegT < cfg.negEveryS), view.embs != nil, view.count >= 2 else { return }
         let age = tracks.age
         let lock = view.boxes[k]
@@ -292,7 +297,7 @@ public final class TargetTracker {
         let cfg = config
         let k = s.state == .locked && s.chosen >= 0 && s.chosen < view.count ? s.chosen : -1
         let doubt = unstable || jumpT == t || (k >= 0 && prevState == .lost) || (rivalGap.map { $0 < cfg.doubtRival } ?? false)
-        let confident = k >= 0 && !doubt && s.app >= cfg.adaptApp && ownHeld >= cfg.settleS && steady()
+        let confident = k >= 0 && k != guess && !doubt && s.app >= cfg.adaptApp && ownHeld >= cfg.settleS && steady()
         bystanders.after(near: k >= 0 ? view.boxes[k] : predictedBox(), observed: k >= 0, chosen: k, confident: confident, dt: dt, cfg)
     }
 
@@ -406,6 +411,7 @@ public final class TargetTracker {
         var (age, isT, beside) = trackInfo(cc)
         let sep = config.switchMargin >= 0
         if cc.count > 0 {
+            let dt = chosen >= 0 && chosen == guess ? 0 : dt  // nobody counts as beside a guess
             age = age.map { $0 + dt }
             if chosen >= 0 {
                 ownHeld = isT[chosen] ? ownHeld + dt : 0  // 0: it moved onto another track

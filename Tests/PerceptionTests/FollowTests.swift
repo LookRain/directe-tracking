@@ -8,7 +8,8 @@ import TrackerCore
 /// detector does see, and not past the coast time.
 @Suite struct FollowTests {
     /// A textured wall (fixed pattern) with a 14 x 40 px figure (a two-tone body) at (x, y).
-    static func frame(figureAt p: SIMD2<Int>?, width W: Int = 320, height H: Int = 480) -> CVPixelBuffer {
+    /// `mark`: something on the wall there that half looks like them (a volume, a stain), flickering with `flicker`.
+    static func frame(figureAt p: SIMD2<Int>?, mark: SIMD2<Int>? = nil, flicker: Int = 0, width W: Int = 320, height H: Int = 480) -> CVPixelBuffer {
         var pb: CVPixelBuffer?
         CVPixelBufferCreate(nil, W, H, kCVPixelFormatType_32BGRA, nil, &pb)
         CVPixelBufferLockBaseAddress(pb!, [])
@@ -21,6 +22,9 @@ import TrackerCore
                 if let p, x >= p.x, x < p.x + 14, y >= p.y, y < p.y + 40 {
                     v = y < p.y + 18 ? 40 : 200
                     c = y < p.y + 18 ? SIMD3(30, 40, 200) : SIMD3(v, 60, 30)  // red top, blue bottom (BGR)
+                } else if let m = mark, x >= m.x, x < m.x + 14, y >= m.y, y < m.y + 40 {
+                    let k = (x * 13 + y * 29) % 64, f = y > m.y + 8 && y < m.y + 14 ? flicker : 0  // a rope across it
+                    c = y < m.y + 18 ? SIMD3(repeating: UInt8(111 + k + f)) : SIMD3(repeating: UInt8(95 + k + f))
                 }
                 let o = y * rb + 4 * x
                 base[o] = c.x; base[o + 1] = c.y; base[o + 2] = c.z; base[o + 3] = 255
@@ -84,5 +88,43 @@ import TrackerCore
         try f.after(t: 0, frame: Self.frame(figureAt: p), state: .locked, chosen: Self.box(p))
         // the figure is gone (out of view): the wall alone doesn't match the figure's patch
         #expect(try f.propose(t: 0.1, frame: Self.frame(figureAt: nil), offset: .zero, shiftKnown: true, predicted: Self.box(p), boxes: []) == nil)
+    }
+
+    /// They fall, and what's left on the wall half looks like them: `seen` is what the detector has at each look after.
+    private func afterAFall(_ f: MotionFollow, seen: (Int) -> [Box]) throws -> [Box?] {
+        let p = SIMD2(150, 200)
+        _ = try f.propose(t: 0, frame: Self.frame(figureAt: p), offset: .zero, shiftKnown: true, predicted: Self.box(p), boxes: [Self.box(p)])
+        try f.after(t: 0, frame: Self.frame(figureAt: p), state: .locked, chosen: Self.box(p))
+        return try (1...12).map { k in
+            let fr = Self.frame(figureAt: nil, mark: p, flicker: k % 2 * 15)
+            let nb = try f.propose(t: Double(k) * 0.1, frame: fr, offset: .zero, shiftKnown: true, predicted: Self.box(p), boxes: seen(k))
+            try f.after(t: Double(k) * 0.1, frame: fr, state: nb == nil ? .uncertain : .locked, chosen: nb)
+            return nb
+        }
+    }
+
+    @Test func aClimberSeenBelowAfterAFallEndsIt() throws {
+        let below = Self.box(SIMD2(144, 252))
+        let old = MotionFollow()
+        old.yieldNear = 0
+        #expect(try afterAFall(old) { _ in [below] }.allSatisfy { $0 != nil })  // the wall does pass for them
+        #expect(try afterAFall(MotionFollow()) { _ in [below] }.allSatisfy { $0 == nil })
+        // someone who was beside them all along says nothing
+        let f = MotionFollow()
+        let p = SIMD2(150, 200)
+        _ = try f.propose(t: 0, frame: Self.frame(figureAt: p), offset: .zero, shiftKnown: true, predicted: Self.box(p), boxes: [Self.box(p), below])
+        try f.after(t: 0, frame: Self.frame(figureAt: p), state: .locked, chosen: Self.box(p))
+        #expect(try f.propose(t: 0.1, frame: Self.frame(figureAt: nil, mark: p), offset: .zero, shiftKnown: true, predicted: Self.box(p), boxes: [below]) != nil)
+    }
+
+    @Test func aStillClimberIsKept() throws {
+        let f = MotionFollow()
+        let p = SIMD2(150, 200)
+        _ = try f.propose(t: 0, frame: Self.frame(figureAt: p), offset: .zero, shiftKnown: true, predicted: Self.box(p), boxes: [Self.box(p)])
+        try f.after(t: 0, frame: Self.frame(figureAt: p), state: .locked, chosen: Self.box(p))
+        for k in 1...30 {  // resting, looking just like their patch, and someone else comes by below
+            let nb = try f.propose(t: Double(k) * 0.1, frame: Self.frame(figureAt: p), offset: .zero, shiftKnown: true, predicted: Self.box(p), boxes: [Self.box(SIMD2(144, 252))])
+            try f.after(t: Double(k) * 0.1, frame: Self.frame(figureAt: p), state: .locked, chosen: try #require(nb))
+        }
     }
 }

@@ -66,3 +66,29 @@ private func tookSomeoneElse(bystanders: Bool) -> Bool {
     walk(to: 500 + 2 * H)  // ...until earned again apart
     #expect(trk.bystanderRuled == [false, true])
 }
+
+/// Locked for 2 s, then the climber falls 1.2 body heights and hangs there, seen, while for 3 s a follower's guess
+/// stays where they were: how long after the guess ends the lock is back on them (s; nil: not in 2 s).
+private func backAfterAGuess(marked: Bool) -> Double? {
+    let c = cands([(500, 600)])[0]
+    var cfg = TrackerConfig()
+    cfg.groundRule = false
+    cfg.bystanders = true
+    let trk = TargetTracker(profile: Profile(feats: c.feats, valid: c.valids), box: c.box, t: 0, config: cfg)
+    let hanging = (500.0, 600 + 1.2 * H)
+    for k in 1...20 { _ = trk.step(t: Double(k) * 0.1, view: cands([(500, 600)])) }
+    for k in 21...50 {
+        if marked { trk.guess = 1 }
+        _ = trk.step(t: Double(k) * 0.1, view: cands([hanging, (500, 600)]))
+    }
+    for k in 51...70 {
+        let s = trk.step(t: Double(k) * 0.1, view: cands([hanging]))
+        if s.state == .locked, s.chosen == 0 { return Double(k - 50) * 0.1 }
+    }
+    return nil
+}
+
+@Test func aGuessTeachesNobodyElse() {
+    #expect(backAfterAGuess(marked: false) == nil, "test is too easy: the climber beside the guess wasn't taken for someone else")
+    #expect((backAfterAGuess(marked: true) ?? 99) <= 0.5)
+}
