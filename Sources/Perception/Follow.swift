@@ -34,7 +34,7 @@ public final class MotionFollow {
     public private(set) var proposed = 0, accepted = 0
 
     /// A grey region of the frame (origin ox, oy); `at` takes frame coordinates, clamped into the region.
-    private struct Grey {
+    struct Grey: Equatable {
         var w: Int, h: Int, px: [Float], ox = 0, oy = 0
         @inline(__always) func at(_ x: Int, _ y: Int) -> Float {
             px[min(max(y - oy, 0), h - 1) * w + min(max(x - ox, 0), w - 1)]
@@ -45,7 +45,7 @@ public final class MotionFollow {
     private var tMoved = -1e9
     private var beside: [Box] = []  // everyone else detected at the last look with the climber confirmed
     private var seen: [Box] = []  // ...and at this look
-    private var prev: (grey: Grey, offset: SIMD2<Double>)?
+    private var prev: (grey: Grey?, offset: SIMD2<Double>)?  // no patch: that look's region was off the picture
     private var proposal: Box?
 
     public init() {}
@@ -68,6 +68,8 @@ public final class MotionFollow {
         guard shiftKnown else { anchor = nil; return nil }  // bumped: the climber may be anywhere
         if let b = box, let last { box = b.offset(offset - last.offset) }
         guard let a = anchor, let b = box, let last, t - a.t <= maxCoastS, a.box.height < maxHeight else { return nil }
+        // the camera carried them off the picture, or only now back
+        guard let g, let before = last.grey else { return nil }
         if boxes.contains(where: { predicted.iou($0) >= 0.3 }) { return nil }  // the detector has someone there
         let h = b.height, w = b.width
         let r = search * h + 2
@@ -81,7 +83,7 @@ public final class MotionFollow {
         var diff = [Float](repeating: 0, count: rw * rh)
         for y in 0..<rh {
             for x in 0..<rw {
-                diff[y * rw + x] = abs(g.at(x0 + x, y0 + y) - last.grey.at(x0 + x - dx, y0 + y - dy))
+                diff[y * rw + x] = abs(g.at(x0 + x, y0 + y) - before.at(x0 + x - dx, y0 + y - dy))
             }
         }
         diff = gaussianBlur(diff, rw, rh, sigma: Float(max(0.6, 0.02 * h)))
@@ -136,7 +138,9 @@ public final class MotionFollow {
             since = a.t
         }
         guard c.height >= 6 else { return }
-        let g = try withPixels(frame) { v in Self.grey(v, Int(c.x0) - 1, Int(c.y0) - 1, Int(c.x1) + 2, Int(c.y1) + 2) }
+        guard let g = try withPixels(frame, { v in
+            Self.grey(v, Int(c.x0) - 1, Int(c.y0) - 1, Int(c.x1) + 2, Int(c.y1) + 2)
+        }) else { return }
         let s = min(max(bodyPx / c.height, 0.35), 3.0)
         let x0 = max(Int(c.x0.rounded()), g.ox), y0 = max(Int(c.y0.rounded()), g.oy)
         let x1 = min(Int(c.x1.rounded()), g.ox + g.w), y1 = min(Int(c.y1.rounded()), g.oy + g.h)
@@ -151,9 +155,11 @@ public final class MotionFollow {
 
     // MARK: pixels
 
-    /// cv2.COLOR_BGR2GRAY (0.299 R + 0.587 G + 0.114 B) of a region (clipped to the frame), as floats.
-    private static func grey(_ v: PixelView, _ ax: Int, _ ay: Int, _ bx: Int, _ by: Int) -> Grey {
-        let x0 = max(ax, 0), y0 = max(ay, 0), x1 = max(min(bx, v.width), x0 + 1), y1 = max(min(by, v.height), y0 + 1)
+    /// cv2.COLOR_BGR2GRAY (0.299 R + 0.587 G + 0.114 B) of a region (clipped to the frame), as floats; nil when none of
+    /// it is in the frame (a followed box is carried along by the camera's shift, however far that goes).
+    static func grey(_ v: PixelView, _ ax: Int, _ ay: Int, _ bx: Int, _ by: Int) -> Grey? {
+        let x0 = max(ax, 0), y0 = max(ay, 0), x1 = min(bx, v.width), y1 = min(by, v.height)
+        guard x1 > x0, y1 > y0 else { return nil }
         let w = x1 - x0, h = y1 - y0
         var out = [Float](repeating: 0, count: w * h)
         for y in 0..<h {
