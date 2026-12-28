@@ -217,8 +217,9 @@ final class PoseNet {
         if let v = ProcessInfo.processInfo.environment["DIRECTE_POSE_CONF"].flatMap(Float.init) { conf = v }  // benches
     }
 
-    /// Detector()(src): pose on the whole of `src` at imgsz 640 (rect letterbox).
-    func detect(_ src: PixelView, pool: BufferPool) throws -> [PoseDet] {
+    /// Detector()(src): pose on the whole of `src` at imgsz 640 (rect letterbox). `least`: people down to this
+    /// confidence instead of `conf`.
+    func detect(_ src: PixelView, pool: BufferPool, least: Float? = nil) throws -> [PoseDet] {
         let lb = Letterbox(srcW: src.width, srcH: src.height, auto: true)
         var model = models[SIMD2(lb.canvasH, lb.canvasW)]
         var mw = lb.canvasW, mh = lb.canvasH, ox = 0, oy = 0
@@ -231,7 +232,7 @@ final class PoseNet {
         }
         let pb = try pool.make(width: mw, height: mh)
         try letterboxInput(src, lb, into: pb, ox: ox, oy: oy)
-        return try decode(model!, pb, lb, ox: ox, oy: oy, srcW: src.width, srcH: src.height)
+        return try decode(model!, pb, lb, ox: ox, oy: oy, srcW: src.width, srcH: src.height, least: least)
     }
 
     /// Pose on a prepared 640x640 square canvas (shared with the mask model).
@@ -239,7 +240,8 @@ final class PoseNet {
         try decode(models[SIMD2(640, 640)]!, c.pb, c.lb, ox: 0, oy: 0, srcW: c.srcW, srcH: c.srcH)
     }
 
-    private func decode(_ model: MLModel, _ pb: CVPixelBuffer, _ lb: Letterbox, ox: Int, oy: Int, srcW: Int, srcH: Int) throws -> [PoseDet] {
+    private func decode(_ model: MLModel, _ pb: CVPixelBuffer, _ lb: Letterbox, ox: Int, oy: Int, srcW: Int, srcH: Int,
+                        least: Float? = nil) throws -> [PoseDet] {
         guard let out = try predict(model, pb).featureValue(for: "detections")?.multiArrayValue else {
             throw PerceptionError.modelOutput("pose detections")
         }
@@ -249,7 +251,7 @@ final class PoseNet {
         let nk = (ch - 5) / 3
         return withDenseFloats(out) { p in
             var dets: [PoseDet] = []
-            for d in nonMaxSuppression(p, channels: ch, anchors: n, nc: 1, conf: conf, iou: iou) {
+            for d in nonMaxSuppression(p, channels: ch, anchors: n, nc: 1, conf: least ?? conf, iou: iou) {
                 let b = d.box
                 let box = sb.box(SIMD4(b[0] - fx, b[1] - fy, b[2] - fx, b[3] - fy))
                 var k: [Keypoint] = []

@@ -311,40 +311,96 @@ public final class Perceiver {
     /// and keypoints (feats zero, valids false, emb nil).
     public func people(in frame: CVPixelBuffer, tiled: Bool = true, describe: Bool = false) throws -> [Candidate] {
         try withPixels(frame) { view in
-            var dets = try models.widePose.detect(view, pool: pool)
-            calls["pose", default: 0] += 1
-            if tiled {
-                let W = view.width, H = view.height
-                let side = min(max(640, min(W, H) / 2), min(W, H))
-                var found: [PoseDet] = []
-                for ty in Self.tiles(H, side) {
-                    for tx in Self.tiles(W, side) {
-                        let t = try models.focusPose.detect(view.crop(tx, ty, side, side), pool: pool)
-                        calls["pose", default: 0] += 1
-                        for d in t {
-                            let off = SIMD4<Float>(Float(tx), Float(ty), Float(tx), Float(ty))
-                            let b = d.box + off
-                            // a box touching an inner tile edge is a cut-off person; another tile has them whole
-                            let cut = (b[0] <= Float(tx) + 1 && tx > 0) || (b[1] <= Float(ty) + 1 && ty > 0)
-                                || (b[2] >= Float(tx + side) - 1 && tx + side < W) || (b[3] >= Float(ty + side) - 1 && ty + side < H)
-                            if cut { continue }
-                            found.append(PoseDet(box: b, conf: d.conf, kpts: d.kpts.map {
-                                Keypoint(x: $0.x + Float(tx), y: $0.y + Float(ty), conf: $0.conf) }))
-                        }
-                    }
-                }
-                for d in found.sorted(by: { $0.conf > $1.conf })
-                where !dets.contains(where: { toBox(d.box).samePerson(toBox($0.box), iouThreshold: 0.3) }) {
-                    dets.append(d)
-                }
-            }
-            let people = dets.map { Person(box: $0.box, kpts: $0.kpts, poly: nil) }
+            let people = try everyone(view, tiled: tiled, least: nil).map { Person(box: $0.box, kpts: $0.kpts, poly: nil) }
             if describe { return try self.describe(view, people) }
             return people.map {
                 Candidate(box: toBox($0.box), feats: [[Float]](repeating: [Float](repeating: 0, count: AppearanceSpec.dim),
                                                               count: AppearanceSpec.regions.count),
                           valids: [Bool](repeating: false, count: AppearanceSpec.regions.count), emb: nil, keypoints: $0.kpts)
             }
+        }
+    }
+
+    /// Someone the pose model saw in a frame, and how sure of them it was (0...1).
+    public struct Sighting: Sendable {
+        public var box: Box
+        public var keypoints: [Keypoint]
+        public var conf: Float
+    }
+
+    /// `people(in:tiled:)` with how sure the pose model is of each, down to `least` (below its own threshold it takes
+    /// holds and shadows for people: for a caller that follows them over time, or asks `confidence(of:in:)` too).
+    public func sightings(in frame: CVPixelBuffer, tiled: Bool, least: Float) throws -> [Sighting] {
+        try withPixels(frame) { view in
+            try everyone(view, tiled: tiled, least: least).map { Sighting(box: toBox($0.box), keypoints: $0.kpts, conf: $0.conf) }
+        }
+    }
+
+    /// The people of `people(in:tiled:)`, as the pose model gives them.
+    private func everyone(_ view: PixelView, tiled: Bool, least: Float?) throws -> [PoseDet] {
+        var dets = try models.widePose.detect(view, pool: pool, least: least)
+        calls["pose", default: 0] += 1
+        guard tiled else { return dets }
+        let W = view.width, H = view.height
+        let side = min(max(640, min(W, H) / 2), min(W, H))
+        var found: [PoseDet] = []
+        for ty in Self.tiles(H, side) {
+            for tx in Self.tiles(W, side) {
+                let t = try models.focusPose.detect(view.crop(tx, ty, side, side), pool: pool, least: least)
+                calls["pose", default: 0] += 1
+                for d in t {
+                    let off = SIMD4<Float>(Float(tx), Float(ty), Float(tx), Float(ty))
+                    let b = d.box + off
+                    // a box touching an inner tile edge is a cut-off person; another tile has them whole
+                    let cut = (b[0] <= Float(tx) + 1 && tx > 0) || (b[1] <= Float(ty) + 1 && ty > 0)
+                        || (b[2] >= Float(tx + side) - 1 && tx + side < W) || (b[3] >= Float(ty + side) - 1 && ty + side < H)
+                    if cut { continue }
+                    found.append(PoseDet(box: b, conf: d.conf, kpts: d.kpts.map {
+                        Keypoint(x: $0.x + Float(tx), y: $0.y + Float(ty), conf: $0.conf) }))
+                }
+            }
+        }
+        for d in found.sorted(by: { $0.conf > $1.conf })
+        where !dets.contains(where: { toBox(d.box).samePerson(toBox($0.box), iouThreshold: 0.3) }) {
+            dets.append(d)
+        }
+        return dets
+    }
+
+    /// How sure the mask model is that there's a person in each of `boxes` (source pixels), 0 where it sees no one: a
+    /// second model's word on people the pose model isn't sure of. It looks at windows of about native resolution, one
+    /// for all the boxes that fit in it.
+    public func confidence(of boxes: [Box], in frame: CVPixelBuffer) throws -> [Float] {
+        guard !boxes.isEmpty else { return [] }
+        let net = models.focusSeg ?? models.secondSeg  // the small model when the medium isn't there
+        return try withPixels(frame) { view in
+            var out = [Float](repeating: 0, count: boxes.count)
+            var left = Array(boxes.indices)
+            while let first = left.first {
+                let b = boxes[first]
+                let win = Self.window(cx: b.center.x, cy: b.center.y, side: max(Self.focus, 1.2 * max(b.height, b.width)),
+                                      width: view.width, height: view.height)
+                // whoever else is wholly in it is asked about in the same look
+                let here = left.filter { i in
+                    let o = boxes[i]
+                    return i == first || (o.x0 >= win.x0 && o.y0 >= win.y0 && o.x1 <= win.x1 && o.y1 <= win.y1)
+                }
+                left.removeAll(where: here.contains)
+                let x0 = Int(win.x0), y0 = Int(win.y0)
+                let seen = try net.detect(view.crop(x0, y0, Int(win.x1) - x0, Int(win.y1) - y0), pool: pool)
+                calls["seg", default: 0] += 1
+                for d in seen {
+                    let s = toBox(d.box + SIMD4<Float>(Float(x0), Float(y0), Float(x0), Float(y0)))
+                    for i in here where d.conf > out[i] {
+                        // the same person: the boxes overlap, or one holds the other (someone cut off or half hidden)
+                        let o = boxes[i]
+                        let iw = max(0, min(s.x1, o.x1) - max(s.x0, o.x0)), ih = max(0, min(s.y1, o.y1) - max(s.y0, o.y0))
+                        let small = min(s.area, o.area), big = max(s.area, o.area)
+                        if s.iou(o) >= 0.4 || (iw * ih >= 0.8 * small && small > 0.3 * big) { out[i] = d.conf }
+                    }
+                }
+            }
+            return out
         }
     }
 

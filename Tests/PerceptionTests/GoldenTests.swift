@@ -66,6 +66,36 @@ func polyIoU(_ a: [SIMD2<Double>], _ b: [SIMD2<Double>], W: Int, H: Int) -> Doub
 
 @Suite(.serialized, .enabled(if: Golden.haveFrames && Golden.haveModels))
 struct PerceptionGolden {
+    /// `sightings`: everyone `people` finds, and those the pose model is less sure of when asked for; `confidence`: the
+    /// mask model sees the ones it's sure of, and no one on the bare wall.
+    @Test func sightingsAndASecondOpinion() throws {
+        let models = try PerceptionModels(.default, directory: Golden.models, computeUnits: Golden.units)
+        let perceiver = Perceiver(models: models)
+        let names = Set((try Golden.json("perception_mid.json")["cases"] as! [[String: Any]]).map { $0["frame"] as! String }).sorted().prefix(6)
+        var sure = 0, agreed = 0, more = 0
+        for name in names {
+            let pb = try Golden.pixelBuffer(png: Golden.frames.appendingPathComponent(name))
+            let people = try perceiver.people(in: pb, tiled: false).map(\.box)
+            let all = try perceiver.sightings(in: pb, tiled: false, least: 0.05)
+            #expect(people.allSatisfy { p in all.contains { $0.box.iou(p) > 0.95 } })
+            #expect(all.allSatisfy { $0.conf >= 0.05 && $0.keypoints.count == 17 })
+            more += all.count - people.count
+            let certain = all.filter { $0.conf >= 0.6 }.map(\.box)
+            let said = try perceiver.confidence(of: certain, in: pb)
+            #expect(said.count == certain.count)
+            sure += certain.count
+            agreed += said.filter { $0 >= 0.3 }.count
+            // a patch of wall as big as a person, with no one near it
+            let W = Double(CVPixelBufferGetWidth(pb)), H = Double(CVPixelBufferGetHeight(pb)), w = W / 8, h = H / 6
+            let walls = stride(from: 0, to: H - h, by: h / 2).flatMap { y in stride(from: 0, to: W - w, by: w / 2).map { Box($0, y, $0 + w, y + h) } }
+            if let wall = walls.first(where: { b in !all.contains { min(b.x1, $0.box.x1) > max(b.x0, $0.box.x0) && min(b.y1, $0.box.y1) > max(b.y0, $0.box.y0) } }) {
+                #expect(try perceiver.confidence(of: [wall], in: pb) == [0], "\(name)")
+            }
+        }
+        #expect(more > 0 && sure > 0 && Double(agreed) >= 0.9 * Double(sure), "\(more) more, \(agreed) of \(sure) agreed")
+        #expect(try perceiver.confidence(of: [], in: Golden.pixelBuffer(png: Golden.frames.appendingPathComponent(names[0]))) == [])
+    }
+
     @Test(arguments: ["lite", "mid"])
     func matchesLab(_ pipeline: String) throws {
         let fx = try Golden.json("perception_\(pipeline).json")
